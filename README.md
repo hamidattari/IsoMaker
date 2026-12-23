@@ -21,7 +21,7 @@ no per-OS variants.
 
 ## Install
 
-1. Open the `release` folder.
+1. Open the `bin\Release` folder.
 2. Double-click **`Install-IsoMaker.cmd`** (keep the `.cmd` files in the same folder as `IsoMaker.exe`).
 3. The menu entry appears; no Explorer windows are closed.
 
@@ -79,22 +79,26 @@ IsoMaker.exe --cli --pvd    image.iso     print the volume descriptor fields
 ```
 IsoMaker.csproj              the project (build and publish settings)
 Program.cs                   entry point and switches
-MainForm.cs                  the window
+MainForm.cs                  the window logic
+MainForm.Designer.cs         the window layout (Visual Studio designer file)
+Theme.cs                     dark theme and custom controls
 SingleInstance.cs            sends several selected files into one window
 ShellMenu.cs                 Explorer integration
 Cli.cs                       headless mode and diagnostics
 IconMaker.cs                 draws the app icon
 Iso\                         the ISO engine and writers
 IsoMaker.ico                 the app icon
-Install-IsoMaker.cmd         registers the menu (copied to release\)
-Uninstall-IsoMaker.cmd       removes it (copied to release\)
+Install-IsoMaker.cmd         registers the menu (copied to bin\Release\)
+Uninstall-IsoMaker.cmd       removes it (copied to bin\Release\)
 tools\                       optional bundled mkisofs.exe goes here
-release\                     built app: IsoMaker.exe, the .cmd files, README.md
+bin\Debug\                   debug build
+bin\Release\                 final app: IsoMaker.exe, the .cmd files, README.md
 ```
 
-Build and publish the `release` folder with:
+Build and publish with:
 
 ```
+dotnet build -c Debug
 dotnet publish -c Release
 ```
 

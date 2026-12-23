@@ -1,20 +1,13 @@
-﻿using IsoMaker.Iso;
+﻿using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using IsoMaker.Iso;
 
 namespace IsoMaker;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
-    private readonly ListView _list = new();
-    private readonly TextBox _label = new();
-    private readonly CheckBox _udf = new();
-    private readonly CheckBox _joliet = new();
-    private readonly TextBox _boot = new();
-    private readonly TextBox _output = new();
-    private readonly Button _create = new();
-    private readonly Button _cancel = new();
-    private readonly ProgressBar _progress = new();
-    private readonly Label _status = new();
-    private readonly LinkLabel _openImage = new();
+    private readonly Font _headerFont = new("Segoe UI", 9f, FontStyle.Bold);
+    private readonly Icon? _appIcon = LoadAppIcon();
 
     private readonly InputSelection _selection = new();
     private readonly System.Collections.Concurrent.ConcurrentQueue<string> _pending = new();
@@ -24,18 +17,37 @@ public sealed class MainForm : Form
     private double _lastReported;
     private bool _labelTouched;
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string appName, string? idList);
+
     public MainForm(IEnumerable<string> initial)
     {
-        Text = "IsoMaker â€” turn files into an ISO";
-        MinimumSize = new Size(760, 600);
-        Size = new Size(880, 660);
-        StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Segoe UI", 9f);
+        DoubleBuffered = true;
+        InitializeComponent();
 
-        BuildLayout();
+        if (_appIcon is not null)
+        {
+            Icon = _appIcon;
+            try { iconBox.Image = new Bitmap(_appIcon.ToBitmap(), new Size(46, 46)); } catch { }
+        }
+
+        WireEvents();
 
         var any = false;
         foreach (var path in initial) { _selection.Add(path); any = true; }
+        RefreshFromSelection(any);
+    }
+
+    private void WireEvents()
+    {
+        _list.DrawColumnHeader += OnDrawColumnHeader;
+        _list.DrawItem += OnDrawItem;
+        _list.DrawSubItem += OnDrawSubItem;
+        _list.Resize += (_, _) => RelayoutColumns();
+        _list.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveSelected(); };
         _list.DragEnter += OnDragEnter;
         _list.DragDrop += OnDragDrop;
         DragEnter += OnDragEnter;
@@ -43,7 +55,51 @@ public sealed class MainForm : Form
         AllowDrop = true;
         _list.AllowDrop = true;
 
-        RefreshFromSelection(any);
+        addFiles.Click += (_, _) => PickFiles();
+        addFolder.Click += (_, _) => PickFolder();
+        remove.Click += (_, _) => RemoveSelected();
+        clear.Click += (_, _) => { _selection.Files.Clear(); _selection.Folders.Clear(); RefreshFromSelection(false); };
+
+        _label.TextChanged += (_, _) => _labelTouched = true;
+        _udf.CheckedChanged += (_, _) => _joliet.Enabled = _udf.Checked;
+
+        browseBoot.Click += (_, _) => PickBoot();
+        clearBoot.Click += (_, _) => _boot.Text = string.Empty;
+        browseOut.Click += (_, _) => PickOutput();
+
+        _create.Click += async (_, _) => await CreateAsync();
+        _cancel.Click += (_, _) => _cancellation?.Cancel();
+
+        _openImage.LinkClicked += (_, _) =>
+        {
+            if (_lastImage is null) return;
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{_lastImage}\"") { UseShellExecute = true }); }
+            catch { }
+        };
+    }
+
+    private static Icon? LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(MainForm).Assembly.GetManifestResourceStream("IsoMaker.ico");
+            return stream is null ? null : new Icon(stream);
+        }
+        catch { return null; }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try
+        {
+            var on = 1;
+            DwmSetWindowAttribute(Handle, 19, ref on, sizeof(int));
+            DwmSetWindowAttribute(Handle, 20, ref on, sizeof(int));
+            DwmSetWindowAttribute(Handle, 35, ref on, sizeof(int));
+        }
+        catch { }
+        try { SetWindowTheme(_list.Handle, "DarkMode_Explorer", null); } catch { }
     }
 
     /// <summary>
@@ -60,6 +116,7 @@ public sealed class MainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        RelayoutColumns();
         DrainPending();
     }
 
@@ -79,170 +136,85 @@ public sealed class MainForm : Form
         Activate();
     }
 
-    // ------------------------------------------------------------------ layout
+    // ------------------------------------------------------------------ list drawing
 
-    private void BuildLayout()
+    private void RelayoutColumns()
     {
-        var root = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 6,
-            Padding = new Padding(14, 12, 14, 10),
-        };
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-        var heading = new Label
-        {
-            AutoSize = true,
-            ForeColor = SystemColors.GrayText,
-            Margin = new Padding(0, 0, 0, 8),
-            Text = "Drop files or folders here â€” together they become the contents of the disc.\n" +
-                   "A single folder is used as the disc root; several items keep their own names at the root.",
-        };
-
-        _list.View = View.Details;
-        _list.FullRowSelect = true;
-        _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-        _list.Dock = DockStyle.Fill;
-        _list.Columns.Add("", 24);
-        _list.Columns.Add("Name", 380);
-        _list.Columns.Add("Size", 110, HorizontalAlignment.Right);
-        _list.Columns.Add("Type", 100);
-        _list.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) RemoveSelected(); };
-
-        var listPanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = new Padding(0, 0, 0, 10) };
-        listPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        listPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        listPanel.Controls.Add(_list, 0, 0);
-
-        var listButtons = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false, Margin = new Padding(0, 6, 0, 0) };
-        var addFiles = new Button { Text = "Add filesâ€¦", AutoSize = true };
-        var addFolder = new Button { Text = "Add folderâ€¦", AutoSize = true };
-        var remove = new Button { Text = "Remove", AutoSize = true };
-        var clear = new Button { Text = "Clear", AutoSize = true };
-        addFiles.Click += (_, _) => PickFiles();
-        addFolder.Click += (_, _) => PickFolder();
-        remove.Click += (_, _) => RemoveSelected();
-        clear.Click += (_, _) => { _selection.Files.Clear(); _selection.Folders.Clear(); RefreshFromSelection(false); };
-        listButtons.Controls.AddRange(new Control[] { addFiles, addFolder, remove, clear });
-        listPanel.Controls.Add(listButtons, 0, 1);
-
-        var options = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 3, Margin = new Padding(0, 0, 0, 6) };
-        options.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
-        options.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        options.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        options.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-        options.Controls.Add(FieldLabel("Volume label"), 0, 0);
-        _label.Width = 220;
-        _label.MaxLength = 32;
-        _label.Anchor = AnchorStyles.Left;
-        _label.TextChanged += (_, _) => _labelTouched = true;
-        options.Controls.Add(_label, 1, 0);
-
-        _udf.Text = "UDF 1.02";
-        _udf.Checked = true;
-        _udf.AutoSize = true;
-        _udf.Anchor = AnchorStyles.Left;
-        _udf.CheckedChanged += (_, _) => _joliet.Enabled = _udf.Checked;
-        options.Controls.Add(_udf, 2, 0);
-
-        _joliet.Text = "Joliet (long names)";
-        _joliet.Checked = true;
-        _joliet.AutoSize = true;
-        _joliet.Anchor = AnchorStyles.Left;
-        options.Controls.Add(_joliet, 3, 0);
-
-        options.Controls.Add(FieldLabel("Boot image"), 0, 1);
-        _boot.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        options.Controls.Add(_boot, 1, 1);
-        var browseBoot = new Button { Text = "Browseâ€¦", AutoSize = true };
-        browseBoot.Click += (_, _) => PickBoot();
-        options.Controls.Add(browseBoot, 2, 1);
-        var clearBoot = new Button { Text = "None", AutoSize = true };
-        clearBoot.Click += (_, _) => _boot.Text = string.Empty;
-        options.Controls.Add(clearBoot, 3, 1);
-
-        var hint = new Label
-        {
-            AutoSize = true,
-            ForeColor = SystemColors.GrayText,
-            Text = "Optional El Torito image (etfsboot.com, cdboot.binâ€¦). Leave empty for a plain data disc.",
-            Margin = new Padding(0, 0, 0, 4),
-        };
-        options.Controls.Add(hint, 0, 2);
-        options.SetColumnSpan(hint, 4);
-
-        var outputRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 0, 0, 8) };
-        outputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
-        outputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        outputRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        outputRow.Controls.Add(FieldLabel("Save as"), 0, 0);
-        _output.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        outputRow.Controls.Add(_output, 1, 0);
-        var browseOut = new Button { Text = "Save asâ€¦", AutoSize = true };
-        browseOut.Click += (_, _) => PickOutput();
-        outputRow.Controls.Add(browseOut, 2, 0);
-
-        var actionRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 1 };
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        _progress.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        _progress.Height = 16;
-        _progress.Maximum = 1000;
-        actionRow.Controls.Add(_progress, 0, 0);
-        _create.Text = "Create ISO";
-        _create.AutoSize = true;
-        _create.Padding = new Padding(10, 2, 10, 2);
-        _create.Enabled = false;
-        _create.Click += async (_, _) => await CreateAsync();
-        actionRow.Controls.Add(_create, 1, 0);
-        _cancel.Text = "Cancel";
-        _cancel.AutoSize = true;
-        _cancel.Enabled = false;
-        _cancel.Click += (_, _) => _cancellation?.Cancel();
-        actionRow.Controls.Add(_cancel, 2, 0);
-
-        var footer = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 6, 0, 0) };
-        _status.AutoSize = true;
-        _status.ForeColor = SystemColors.GrayText;
-        _status.Margin = new Padding(2, 3, 12, 0);
-        _status.Text = "Ready.";
-        _openImage.AutoSize = true;
-        _openImage.Visible = false;
-        _openImage.Text = "Show the finished image";
-        _openImage.LinkClicked += (_, _) =>
-        {
-            if (_lastImage is null) return;
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{_lastImage}\"") { UseShellExecute = true }); }
-            catch { }
-        };
-        footer.Controls.Add(_status);
-        footer.Controls.Add(_openImage);
-
-        root.Controls.Add(heading, 0, 0);
-        root.Controls.Add(listPanel, 0, 1);
-        root.Controls.Add(options, 0, 2);
-        root.Controls.Add(outputRow, 0, 3);
-        root.Controls.Add(actionRow, 0, 4);
-        root.Controls.Add(footer, 0, 5);
-        Controls.Add(root);
+        if (_list.Columns.Count < 4) return;
+        var fixedWidth = _list.Columns[0].Width + _list.Columns[2].Width + _list.Columns[3].Width;
+        var nameWidth = Math.Max(140, _list.ClientSize.Width - fixedWidth - 2);
+        if (_list.Columns[1].Width != nameWidth) _list.Columns[1].Width = nameWidth;
     }
 
-    private static Label FieldLabel(string text) => new()
+    private void OnDrawColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
     {
-        Text = text,
-        AutoSize = true,
-        Anchor = AnchorStyles.Left,
-        Margin = new Padding(0, 6, 6, 0),
-    };
+        var g = e.Graphics;
+        using (var b = new SolidBrush(Theme.Surface)) g.FillRectangle(b, e.Bounds);
+        using (var pen = new Pen(Theme.Border))
+            g.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+        if (e.ColumnIndex == 0) return;
+
+        var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
+        var rect = e.Bounds;
+        if (e.ColumnIndex == 2)
+        {
+            flags |= TextFormatFlags.Right;
+            rect = new Rectangle(rect.X, rect.Y, rect.Width - 8, rect.Height);
+        }
+        else
+        {
+            rect = new Rectangle(rect.X + 4, rect.Y, rect.Width - 8, rect.Height);
+        }
+        TextRenderer.DrawText(g, e.Header?.Text ?? string.Empty, _headerFont, rect, Theme.Muted, flags);
+    }
+
+    private void OnDrawItem(object? sender, DrawListViewItemEventArgs e)
+    {
+        var g = e.Graphics;
+        var bg = e.Item.Selected ? Theme.AccentSoft : Theme.SurfaceAlt;
+        using (var b = new SolidBrush(bg)) g.FillRectangle(b, e.Bounds);
+        using (var pen = new Pen(Theme.Separator))
+            g.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+    }
+
+    private void OnDrawSubItem(object? sender, DrawListViewSubItemEventArgs e)
+    {
+        var g = e.Graphics;
+        if (e.ColumnIndex == 0)
+        {
+            var subItems = e.Item?.SubItems;
+            var isFolder = subItems is not null && subItems.Count > 3 &&
+                           string.Equals(subItems[3].Text, "Folder", StringComparison.Ordinal);
+            const int size = 7;
+            var x = e.Bounds.X + (e.Bounds.Width - size) / 2;
+            var y = e.Bounds.Y + (e.Bounds.Height - size) / 2;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var brush = new SolidBrush(isFolder ? Theme.Folder : Theme.Muted);
+            g.FillEllipse(brush, x, y, size, size);
+            g.SmoothingMode = SmoothingMode.Default;
+            return;
+        }
+
+        var text = e.SubItem?.Text ?? string.Empty;
+        var selected = e.Item?.Selected == true;
+        var color = e.ColumnIndex == 1
+            ? Theme.Text
+            : selected ? Color.FromArgb(198, 205, 219) : Theme.Muted;
+        var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
+        var rect = e.Bounds;
+        if (e.ColumnIndex == 2)
+        {
+            flags |= TextFormatFlags.Right;
+            rect = new Rectangle(rect.X, rect.Y, rect.Width - 8, rect.Height);
+        }
+        else
+        {
+            rect = new Rectangle(rect.X + 4, rect.Y, rect.Width - 8, rect.Height);
+        }
+        TextRenderer.DrawText(g, text, _list.Font, rect, color, flags);
+    }
 
     // ------------------------------------------------------------------ input
 
@@ -348,10 +320,11 @@ public sealed class MainForm : Form
                 "",
                 info.Name,
                 info.Exists ? FormatSize(info.Length) : "missing",
-                info.Exists ? info.Extension.Trim('.').ToUpperInvariant() : "â€”",
+                info.Exists ? info.Extension.Trim('.').ToUpperInvariant() : "—",
             }) { Tag = file });
         }
         _list.EndUpdate();
+        RelayoutColumns();
 
         if (forceLabel || !_labelTouched) _label.Text = _selection.SuggestLabel();
         UpdateDefaults();
@@ -402,7 +375,7 @@ public sealed class MainForm : Form
             files++;
             try { var info = new FileInfo(file); if (info.Exists) bytes += info.Length; } catch { }
         }
-        return $"{_selection.Folders.Count + _selection.Files.Count} item(s) â€” {files} file(s), {FormatSize(bytes)}";
+        return $"{_selection.Folders.Count + _selection.Files.Count} item(s) — {files} file(s), {FormatSize(bytes)}";
     }
 
     private static string FormatSize(long bytes)
@@ -525,14 +498,14 @@ public sealed class MainForm : Form
 
             _progress.Value = _progress.Maximum;
             var size = new FileInfo(full).Length;
-            _status.Text = $"Done â€” {Path.GetFileName(full)}, {FormatSize(size)}, label {label}" +
+            _status.Text = $"Done — {Path.GetFileName(full)}, {FormatSize(size)}, label {label}" +
                            (skipped.Count > 0 ? $" ({skipped.Count} unreadable item(s) skipped)" : string.Empty);
             _openImage.Visible = true;
         }
         catch (OperationCanceledException)
         {
             TryDelete(full);
-            _status.Text = "Cancelled â€” nothing was kept.";
+            _status.Text = "Cancelled — nothing was kept.";
         }
         catch (Exception ex)
         {
